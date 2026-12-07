@@ -1,4 +1,13 @@
-"""Durable module records; a write transaction holds its snapshot through validation."""
+"""Durable module records; a write transaction holds its snapshot through validation.
+
+写入边界约定：
+- ``edit`` 打开一个 ``BEGIN IMMEDIATE`` 事务，业务校验失败由服务层抛
+  ``DomainError`` 并显式 ``rollback``，只有顺利离开 ``yield`` 才会 ``commit``。
+- 提交（commit）发生在 HTTP 回复组装之前；即使随后回复中断（客户端断连），
+  已提交的登记仍然落库，可按交接编号从原工作台查回。
+- 交接台账（handovers）与各业务模块使用各自独立的事务，工单保存失败只回滚
+  工单自身，不会撤销已经提交的物资出库登记。
+"""
 
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
@@ -26,24 +35,64 @@ class Store:
                     for name, rows in SEED_ROWS.items()
                 ],
             )
+            # 独立交接台账：交接编号是唯一继续凭据，与业务模块记录分表分事务。
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS handovers (
+                    handover_no TEXT PRIMARY KEY,
+                    record TEXT NOT NULL
+                )
+                """
+            )
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=10)
 
     @contextmanager
     def edit(self, module):
-        with closing(self.connect()) as db, db:
+        """单模块写事务：校验异常 -> 显式回滚；正常退出 -> 显式提交。
+
+        提交在上下文退出时完成，早于路由层构造 HTTP 回复，因此“写入成功后
+        浏览器断开”不会撤销已落库的登记。
+        """
+        db = self.connect()
+        try:
             db.execute("BEGIN IMMEDIATE")
             records = self.read(db, module)
             token = self.active.set((db, module, records))
             try:
-                yield
+                yield records
+            except BaseException:
+                # 业务拒绝（DomainError）或任何异常：明确回滚，不留半成品。
+                db.rollback()
+                raise
+            else:
                 db.execute(
                     "UPDATE modules SET records=? WHERE name=?",
                     (json.dumps(records, ensure_ascii=False), module),
                 )
+                # 先落库提交，之后才允许对外回复。
+                db.commit()
             finally:
                 self.active.reset(token)
+        finally:
+            db.close()
+
+    @contextmanager
+    def edit_handover(self):
+        """交接台账写事务：与业务模块事务互不嵌套、各自独立提交/回滚。"""
+        db = self.connect()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                yield db
+            except BaseException:
+                db.rollback()
+                raise
+            else:
+                db.commit()
+        finally:
+            db.close()
 
     @staticmethod
     def read(db, module):
@@ -209,6 +258,30 @@ class Store:
                     "total_abnormal": total_abnormal,
                 })
         return {"chains": results}
+
+    # ── 交接台账（独立于业务模块表，独立事务）──
+
+    def read_handover(self, db, handover_no: str):
+        row = db.execute(
+            "SELECT record FROM handovers WHERE handover_no=?", (handover_no,)
+        ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def write_handover(self, db, handover: dict):
+        db.execute(
+            "INSERT INTO handovers (handover_no, record) VALUES (?,?)\n"
+            "ON CONFLICT(handover_no) DO UPDATE SET record=excluded.record",
+            (handover["handover_no"], json.dumps(handover, ensure_ascii=False)),
+        )
+
+    def list_handovers(self) -> list[dict]:
+        with closing(self.connect()) as db:
+            return [
+                json.loads(encoded)
+                for _, encoded in db.execute(
+                    "SELECT handover_no, record FROM handovers ORDER BY rowid"
+                )
+            ]
 
 
 store = Store()

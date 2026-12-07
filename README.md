@@ -11,14 +11,18 @@
 .
 ├── frontend/                 Vue 3 + Vite + TypeScript 前端
 │   ├── src/views/WorkbenchView.vue|tsx  全部模块共享工作台
+│   ├── src/views/HandoverView.vue       出库交接台（交接编号驱动两侧办理）
 │   ├── src/data/modules.ts              18个业务模块配置
 │   ├── src/api/              统一请求封装
 │   └── vite.config.ts        dev server 配置（open: false）
 ├── backend/                  FastAPI（Python） 后端
 │   ├── app/routers/resource.py  通用查询/导出/登记/动作接口
+│   ├── app/routers/handover.py  出库交接固定路径（注册在动态路由之前）
 │   ├── app/services/<key>.py    每个模块独立领域逻辑
-│   ├── app/services/base.py     共享服务骨架
-│   └── app/store.py          内存数据仓库与示例数据
+│   ├── app/services/base.py     共享服务骨架（DomainError 回滚边界）
+│   ├── app/services/handover.py 交接台账领域（编号唯一凭据/互斥终态/幂等）
+│   └── app/store.py          SQLite 仓库：模块表与交接表分表分事务
+├── tests/                    端到端与全模块回归脚本（标准库，对真实服务发 HTTP）
 ├── .gitignore
 └── docker-compose.yml
 ```
@@ -75,3 +79,29 @@ npm run dev
 - 各模块的校验和状态流转位于对应的服务文件中。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+
+## 写入事务边界
+
+- 每次登记/动作在 `store.edit(module)` 内开启 `BEGIN IMMEDIATE` 事务；业务校验
+  失败由服务层抛 `DomainError`，事务显式 `rollback`，接口仍按旧契约返回
+  `ok=false` 与原因。
+- 校验通过后在上下文退出时显式 `commit`，提交发生在路由组装 HTTP 回复之前。
+  因此“写入成功但回复中断（客户端断连）”只丢失回执，登记仍然落库，可凭交接
+  编号从原工作台查回。
+- 交接台账（`handovers` 表）与各业务模块分表、分事务：工单保存失败只回滚
+  工单自身，不会撤销已提交的物资出库，也不允许同箱数的另一笔顶替原件。
+
+## 出库交接（应急物资 × 消毒灭源）
+
+- 交接编号写在原表单的“备注说明”里，原表单字段、状态机、接口输入输出均不变；
+  工作台筛选栏新增“备注说明”，可按交接编号查回原件及经办席位。
+- 一张交接单只有一条办结路径：仓库“收回换领”与班组“领用确认/退回换领”
+  互斥，先凭有效编号办结者锁定终态（待验入 → 已收回换领 / 已退回换领 /
+  已领用确认），退回与领用不能都确认。
+- 交接编号是唯一继续凭据，箱数或录入内容不能替代；同箱数的另一笔（如 J2）
+  无法改挂或顶替已归属 J1 的工单。
+- 已终态后重复同一动作幂等返回原结果（不新增事件），重复冲突动作直接拒绝。
+- 前端入口为侧边栏“出库交接台”（`/handovers`），后端接口前缀 `/api/handovers`，
+  固定路径注册在 `/api/{module}` 动态路由之前。
+- 验证脚本：`tests/e2e_handover.py`（J1/J2 全场景含真实 TCP 断连）、
+  `tests/regression_modules.py`（18 模块契约与回滚回归）。

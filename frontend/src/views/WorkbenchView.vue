@@ -111,7 +111,15 @@ const rows = ref<EntryRow[]>([])
 const total = ref(0)
 const errorMessage = ref('')
 const filters = ref<Record<string, string>>({})
-const filterFields = meta.fields.slice(0, 3)
+// 保留前三字段的原检索习惯，并把“备注说明”纳入筛选：交接编号写在备注里，
+// 回执丢失时仍可从原工作台按本次交接编号查回原件与经办席位。
+const filterFields = computed(() => {
+  const fields = meta.fields.slice(0, 3)
+  if (meta.fields.includes('备注说明') && !fields.includes('备注说明')) {
+    fields.push('备注说明')
+  }
+  return fields
+})
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})

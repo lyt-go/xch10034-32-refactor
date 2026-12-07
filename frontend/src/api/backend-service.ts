@@ -68,3 +68,81 @@ export async function loadOverview(): Promise<OverviewResult> {
   if (!response.ok) throw new Error('运营概览读取失败')
   return await response.json()
 }
+
+// ── 出库交接：交接编号驱动的两侧办理，独立于原模块表单接口 ──
+
+export type HandoverRow = {
+  handover_no: string
+  box_count: number
+  status: string
+  supply_module: string
+  supply_id: number
+  work_order_id: number | null
+  decided_side: string | null
+  operator_seat: string
+  interrupted: boolean
+  created_at: string
+  updated_at: string
+  events: { at: string; side: string; action: string; seat: string; note: string }[]
+  replayed?: boolean
+}
+
+export type HandoverResult = {
+  ok: boolean
+  message: string
+  item?: HandoverRow
+  replayed?: boolean
+  interrupted?: boolean
+  committed?: boolean
+  handover_no?: string
+}
+
+async function postHandover(path: string, body: Record<string, unknown>): Promise<HandoverResult> {
+  const response = await request(path, { method: 'POST', body: JSON.stringify(body) })
+  return await response.json()
+}
+
+export async function listHandovers(): Promise<{ ok: boolean; items: HandoverRow[] }> {
+  const response = await request('/api/handovers')
+  if (!response.ok) throw new Error('交接台账读取失败')
+  return await response.json()
+}
+
+export function openHandover(body: {
+  handover_no: string
+  box_count: number
+  supply_id: number
+  operator_seat?: string
+  interrupt_reply?: boolean
+}): Promise<HandoverResult> {
+  return postHandover('/api/handovers/open', body)
+}
+
+export function attachWorkOrder(body: {
+  handover_no: string
+  work_order_id: number
+}): Promise<HandoverResult> {
+  return postHandover('/api/handovers/work-order', body)
+}
+
+export function decideHandover(body: {
+  handover_no: string
+  action: string
+  side?: string
+  operator_seat?: string
+  work_order_id?: number | null
+}): Promise<HandoverResult> {
+  return postHandover('/api/handovers/decide', body)
+}
+
+export function resolveHandover(body: {
+  handover_no: string
+  box_count?: number | null
+}): Promise<Record<string, unknown>> {
+  return postHandover('/api/handovers/resolve', body)
+}
+
+export async function traceHandover(handoverNo: string): Promise<Record<string, unknown>> {
+  const response = await request(`/api/handovers/trace/${encodeURIComponent(handoverNo)}`)
+  return await response.json()
+}
